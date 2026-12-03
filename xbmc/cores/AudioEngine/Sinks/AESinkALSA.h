@@ -13,6 +13,7 @@
 #include "threads/CriticalSection.h"
 
 #include <stdint.h>
+#include <vector>
 
 #include <alsa/asoundlib.h>
 
@@ -39,6 +40,8 @@ public:
   double GetCacheTotal() override;
   unsigned int AddPackets(uint8_t **data, unsigned int frames, unsigned int offset) override;
   void Drain() override;
+  bool HasMute() override;
+  void SetMute(bool mute) override;
 
 private:
   CAEChannelInfo GetChannelLayoutRaw(const AEAudioFormat& format);
@@ -56,6 +59,7 @@ private:
 
   void GetAESParams(const AEAudioFormat& format, std::string& params);
   void HandleError(const char* name, int err);
+  void RewindToSilence();
 
   std::string m_initDevice;
   AEAudioFormat m_initFormat;
@@ -65,6 +69,8 @@ private:
   bool m_passthrough = false;
   std::string m_device;
   snd_pcm_t *m_pcm;
+  bool m_muted = false;
+  std::vector<uint8_t> m_silence;
   int m_timeout = 0;
   // support fragmentation, e.g. looping in the sink to get a certain amount of data onto the device
   bool m_fragmented = false;

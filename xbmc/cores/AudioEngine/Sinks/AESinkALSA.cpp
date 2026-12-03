@@ -908,7 +908,17 @@ unsigned int CAESinkALSA::AddPackets(uint8_t **data, unsigned int frames, unsign
     return INT_MAX;
   }
 
-  void *buffer = data[0]+offset*m_format.m_frameSize;
+  const uint8_t* src = data[0] + offset * m_format.m_frameSize;
+  if (m_muted && !m_passthrough)
+  {
+    // the engine leaves muting to us, see HasMute(). All PCM formats used here are signed
+    // or float, for which zero bytes are silence.
+    const size_t bytes = static_cast<size_t>(frames) * m_format.m_frameSize;
+    if (m_silence.size() < bytes)
+      m_silence.assign(bytes, 0);
+    src = m_silence.data();
+  }
+  const void* buffer = src;
   unsigned int amount = 0;
   int64_t data_left = (int64_t) frames;
   int frames_written = 0;
@@ -946,9 +956,72 @@ unsigned int CAESinkALSA::AddPackets(uint8_t **data, unsigned int frames, unsign
 
     frames_written += ret;
     data_left -= ret;
-    buffer = data[0]+offset*m_format.m_frameSize + frames_written*m_format.m_frameSize;
+    buffer = src + static_cast<size_t>(frames_written) * m_format.m_frameSize;
   }
   return frames_written;
+}
+
+bool CAESinkALSA::HasMute()
+{
+  // Scaling an encoded stream is not an option, leave passthrough to the engine
+  return !m_passthrough;
+}
+
+void CAESinkALSA::SetMute(bool mute)
+{
+  if (m_muted == mute)
+    return;
+
+  m_muted = mute;
+
+  // Samples added from now on are silence. On mute also replace what is already queued on
+  // the device, otherwise it would keep playing for up to a buffer length. On unmute the
+  // silence that was queued instead has to play out, the original audio is gone.
+  if (mute)
+    RewindToSilence();
+}
+
+void CAESinkALSA::RewindToSilence()
+{
+  if (!m_pcm || m_passthrough)
+    return;
+
+  const snd_pcm_state_t state = snd_pcm_state(m_pcm);
+  if (state != SND_PCM_STATE_RUNNING && state != SND_PCM_STATE_PREPARED)
+    return;
+
+  // Not every device or plugin can rewind. Without it we only lose the early effect.
+  snd_pcm_sframes_t rewindable = snd_pcm_rewindable(m_pcm);
+  if (rewindable <= 0)
+    return;
+
+  const snd_pcm_sframes_t rewound = snd_pcm_rewind(m_pcm, rewindable);
+  if (rewound <= 0)
+    return;
+
+  CLog::Log(LOGDEBUG, "CAESinkALSA::SetMute - replacing {} queued frames with silence", rewound);
+
+  // Refill exactly what was rewound so the fill level, and with it the reported delay and
+  // the A/V sync, stay as they were.
+  const size_t bytes = static_cast<size_t>(rewound) * m_format.m_frameSize;
+  if (m_silence.size() < bytes)
+    m_silence.assign(bytes, 0);
+
+  const uint8_t* buffer = m_silence.data();
+  snd_pcm_sframes_t left = rewound;
+  while (left > 0)
+  {
+    snd_pcm_sframes_t ret = snd_pcm_writei(m_pcm, buffer, left);
+    if (ret < 0)
+    {
+      ret = snd_pcm_recover(m_pcm, static_cast<int>(ret), 1);
+      if (ret < 0)
+        HandleError("snd_pcm_writei(mute)", static_cast<int>(ret));
+      return;
+    }
+    left -= ret;
+    buffer += static_cast<size_t>(ret) * m_format.m_frameSize;
+  }
 }
 
 void CAESinkALSA::HandleError(const char* name, int err)
