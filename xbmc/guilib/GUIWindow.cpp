@@ -741,6 +741,7 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
     {
       if (message.GetPointer())
       {
+        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
         CGUIControl *control = static_cast<CGUIControl*>(message.GetPointer());
         control->AllocResources();
         AddControl(control);
@@ -751,6 +752,7 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
     {
       if (message.GetPointer())
       {
+        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
         CGUIControl *control = static_cast<CGUIControl*>(message.GetPointer());
         RemoveControl(control);
         control->FreeResources(true);
