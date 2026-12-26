@@ -516,6 +516,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
     m_pHardware->Release();
     m_pHardware = nullptr;
   }
+  m_flushPending = false;
 
   FilterClose();
 }
@@ -619,6 +620,17 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
     Reset();
   }
 
+  // a flush is waiting to be reported, the packet has to follow the replayed ones
+  if (m_flushPending)
+    return false;
+
+  // the hardware decoder has failed, keep the packet for the reopened decoder
+  if (m_pHardware && m_pHardware->HasFailed())
+  {
+    m_startedInput = true; // let GetPicture() report the failure
+    return false;
+  }
+
   if (packet.recoveryPoint)
     m_started = true;
 
@@ -677,6 +689,12 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
       {
         return false;
       }
+      // Check() reports this only once, pass it on through GetPicture()
+      if (result == VC_FLUSHED)
+      {
+        m_flushPending = true;
+        return false;
+      }
     }
   }
 
@@ -692,6 +710,12 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
 
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPicture)
 {
+  if (m_flushPending)
+  {
+    m_flushPending = false;
+    return VC_FLUSHED;
+  }
+
   if (!m_startedInput)
   {
     return VC_BUFFER;
@@ -747,7 +771,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   int ret = avcodec_receive_frame(m_pCodecContext, m_pDecodedFrame);
 
   if (m_decoderState == STATE_HW_FAILED && !m_pHardware)
+  {
+    m_replayOnReopen = true;
     return VC_REOPEN;
+  }
 
   if(m_iLastKeyframe < m_pCodecContext->has_b_frames + 2)
     m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;
@@ -976,6 +1003,7 @@ void CDVDVideoCodecFFmpeg::Reset()
 {
   m_started = false;
   m_startedInput = false;
+  m_flushPending = false;
   m_interlaced = false;
   m_decoderPts = DVD_NOPTS_VALUE;
   m_skippedDeint = 0;
@@ -1011,6 +1039,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::HandleHwFatal()
             "CDVDVideoCodecFFmpeg::{} - hw decode failure {} (consecutive), retrying hardware",
             __FUNCTION__, m_hwFailedCount);
   m_decoderState = STATE_NONE;
+  // a decoder that hands over to another one hasn't failed, the next one needs the packets
+  m_replayOnReopen = !m_pHardware->HasFailed();
   return VC_REOPEN;
 }
 

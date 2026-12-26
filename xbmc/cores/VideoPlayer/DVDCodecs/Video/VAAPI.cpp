@@ -1083,6 +1083,12 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
   return CDVDVideoCodec::VC_ERROR;
 }
 
+bool CDecoder::HasFailed() const
+{
+  std::unique_lock lock(m_DecoderSection);
+  return m_DisplayState == VAAPI_ERROR;
+}
+
 CDVDVideoCodec::VCReturn CDecoder::Check(AVCodecContext* avctx)
 {
   EDisplayState state;
