@@ -212,6 +212,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
     m_fForcedAspectRatio = static_cast<float>(hint.aspect);
   else
     m_fForcedAspectRatio = 0.0f;
+  m_processInfo.SetVideoForcedAspect(m_fForcedAspectRatio);
 
   if (m_pVideoCodec && m_pVideoCodec->Reconfigure(hint))
   {
@@ -453,6 +454,7 @@ void CVideoPlayerVideo::Process()
     {
       CLog::Log(LOGDEBUG, "CVideoPlayerVideo - CDVDMsg::VIDEO_SET_ASPECT");
       m_fForcedAspectRatio = static_cast<float>(*std::static_pointer_cast<CDVDMsgDouble>(pMsg));
+      m_processInfo.SetVideoForcedAspect(m_fForcedAspectRatio);
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
     {
@@ -725,11 +727,21 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
   if (decoderState == CDVDVideoCodec::VC_REOPEN)
   {
-    while (!m_packets.empty())
+    if (m_pVideoCodec->ReplayPacketsOnReopen())
     {
-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
-      m_packets.pop_front();
-      SendMessage(msg, 10);
+      while (!m_packets.empty())
+      {
+        auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
+        m_packets.pop_front();
+        SendMessage(msg, 10);
+      }
+    }
+    else
+    {
+      CLog::Log(LOGWARNING,
+                "CVideoPlayerVideo - decoder reopen requested, dropping {} buffered packets "
+                "instead of replaying them",
+                m_packets.size());
     }
 
     m_pVideoCodec->Reopen();
