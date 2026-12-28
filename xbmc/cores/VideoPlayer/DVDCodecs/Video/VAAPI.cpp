@@ -17,6 +17,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
+#include "utils/MathUtils.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/XTimeUtils.h"
@@ -24,10 +25,16 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#if defined(HAVE_GBM)
+#include "windowing/gbm/WinSystemGbm.h"
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 #include <drm_fourcc.h>
 #include <va/va_drm.h>
@@ -67,6 +74,142 @@ constexpr auto SETTING_VIDEOPLAYER_USEVAAPIVC1 = "videoplayer.usevaapivc1";
 constexpr auto SETTING_VIDEOPLAYER_USEVAAPIVP8 = "videoplayer.usevaapivp8";
 constexpr auto SETTING_VIDEOPLAYER_USEVAAPIVP9 = "videoplayer.usevaapivp9";
 constexpr auto SETTING_VIDEOPLAYER_PREFERVAAPIRENDER = "videoplayer.prefervaapirender";
+constexpr auto SETTING_VIDEOPLAYER_VAAPIHWSCALING = "videoplayer.vaapihwscaling";
+constexpr auto SETTING_VIDEOPLAYER_VAAPIHWSCALINGQUALITY = "videoplayer.vaapihwscalingquality";
+
+namespace
+{
+bool IsGbmWindowSystem()
+{
+#if defined(HAVE_GBM)
+  return dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()) !=
+         nullptr;
+#else
+  return false;
+#endif
+}
+
+// The setting is only meaningful on GBM; never read it without this check.
+// Turning off "Prefer VAAPI render method" turns hardware scaling off too.
+bool IsHwScalingEnabled()
+{
+#if !defined(HAS_GLES)
+  return false;
+#endif
+
+  if (!IsGbmWindowSystem())
+    return false;
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  if (!settingsComponent)
+    return false;
+
+  const auto settings = settingsComponent->GetSettings();
+  return settings && settings->GetBool(SETTING_VIDEOPLAYER_VAAPIHWSCALING) &&
+         settings->GetBool(SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
+}
+
+// The scaling quality setting is only offered, and only honoured, with Intel
+// drivers: Mesa ignores VA_FILTER_SCALING_HQ, so there it would do nothing.
+bool IsIntelVaDriver(VADisplay dpy)
+{
+  if (!dpy)
+    return false;
+
+  const char* vendor = vaQueryVendorString(dpy);
+  if (!vendor)
+    return false;
+
+  return std::string_view(vendor).find("Intel") != std::string_view::npos;
+}
+
+// Scaling filter flags for the scaling VPP. Read when the postproc is created,
+// so a changed setting applies from the next playback.
+unsigned int GetHwScalingFilterFlags(VADisplay dpy)
+{
+  if (!IsIntelVaDriver(dpy))
+    return VA_FILTER_SCALING_HQ;
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  if (!settingsComponent)
+    return VA_FILTER_SCALING_HQ;
+
+  const auto settings = settingsComponent->GetSettings();
+  if (settings && settings->GetInt(SETTING_VIDEOPLAYER_VAAPIHWSCALINGQUALITY) == 0)
+    return VA_FILTER_SCALING_DEFAULT;
+
+  return VA_FILTER_SCALING_HQ;
+}
+
+// Describes the picture's colorimetry identically for VPP input and output, so
+// that the VPP resizes without converting. Left unset, the driver picks its own
+// defaults for each side (iHD: BT.601 in, BT.709 out). Every field gets a
+// concrete value for the same reason.
+void SetScalingColorProperties(VAProcPipelineParameterBuffer& params,
+                               const VideoPicture& picture,
+                               bool explicitStandard)
+{
+  AVColorSpace matrix = picture.color_space;
+  if (matrix == AVCOL_SPC_UNSPECIFIED)
+    matrix =
+        (picture.iWidth > 1024 || picture.iHeight >= 600) ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+
+  VAProcColorStandardType standard = VAProcColorStandardBT601;
+  AVColorPrimaries primaries = AVCOL_PRI_SMPTE170M;
+  if (matrix == AVCOL_SPC_BT709)
+  {
+    standard = VAProcColorStandardBT709;
+    primaries = AVCOL_PRI_BT709;
+  }
+  else if (matrix == AVCOL_SPC_BT2020_NCL || matrix == AVCOL_SPC_BT2020_CL)
+  {
+    standard = VAProcColorStandardBT2020;
+    primaries = AVCOL_PRI_BT2020;
+  }
+  if (picture.color_primaries != AVCOL_PRI_UNSPECIFIED)
+    primaries = picture.color_primaries;
+
+  const AVColorTransferCharacteristic transfer =
+      picture.color_transfer != AVCOL_TRC_UNSPECIFIED ? picture.color_transfer : AVCOL_TRC_BT709;
+
+  uint8_t chromaSiting = VA_CHROMA_SITING_VERTICAL_CENTER | VA_CHROMA_SITING_HORIZONTAL_LEFT;
+  switch (picture.chroma_position)
+  {
+    case AVCHROMA_LOC_CENTER:
+      chromaSiting = VA_CHROMA_SITING_VERTICAL_CENTER | VA_CHROMA_SITING_HORIZONTAL_CENTER;
+      break;
+    case AVCHROMA_LOC_TOPLEFT:
+      chromaSiting = VA_CHROMA_SITING_VERTICAL_TOP | VA_CHROMA_SITING_HORIZONTAL_LEFT;
+      break;
+    case AVCHROMA_LOC_TOP:
+      chromaSiting = VA_CHROMA_SITING_VERTICAL_TOP | VA_CHROMA_SITING_HORIZONTAL_CENTER;
+      break;
+    case AVCHROMA_LOC_BOTTOMLEFT:
+      chromaSiting = VA_CHROMA_SITING_VERTICAL_BOTTOM | VA_CHROMA_SITING_HORIZONTAL_LEFT;
+      break;
+    case AVCHROMA_LOC_BOTTOM:
+      chromaSiting = VA_CHROMA_SITING_VERTICAL_BOTTOM | VA_CHROMA_SITING_HORIZONTAL_CENTER;
+      break;
+    default:
+      break;
+  }
+
+  VAProcColorProperties properties{};
+  properties.chroma_sample_location = chromaSiting;
+  properties.color_range = picture.color_range ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+  properties.colour_primaries = primaries;
+  properties.transfer_characteristics = transfer;
+  properties.matrix_coefficients = matrix;
+
+  if (explicitStandard)
+    standard = VAProcColorStandardExplicit;
+
+  params.surface_color_standard = standard;
+  params.output_color_standard = standard;
+  params.input_color_properties = properties;
+  params.output_color_properties = properties;
+}
+} // namespace
 
 // a released decoder must not overwrite the label of the codec that replaced it
 static void SetDeintLabel(const CVaapiConfig& config, const std::string& label)
@@ -133,6 +276,7 @@ bool CVAAPIContext::EnsureContext(CVAAPIContext **ctx, CDecoder *decoder)
   }
 
   m_context = new CVAAPIContext();
+  m_context->m_refCount = 1;
   *ctx = m_context;
   {
     std::unique_lock gLock(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -144,8 +288,6 @@ bool CVAAPIContext::EnsureContext(CVAAPIContext **ctx, CDecoder *decoder)
       return false;
     }
   }
-
-  m_context->m_refCount++;
 
   if (!m_context->IsValidDecoder(decoder))
     m_context->m_decoders.push_back(decoder);
@@ -513,9 +655,9 @@ std::string CCapabilities::ToString() const
   return out;
 }
 
-CDecoder::CDecoder(CProcessInfo& processInfo) :
-  m_vaapiOutput(*this, &m_inMsgEvent),
-  m_processInfo(processInfo)
+CDecoder::CDecoder(CProcessInfo& processInfo)
+  : m_vaapiOutput(*this, &m_inMsgEvent),
+    m_processInfo(processInfo)
 {
   m_vaapiConfig.videoSurfaces = &m_videoSurfaces;
 
@@ -594,6 +736,9 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
   m_vaapiConfig.surfaceWidth = avctx->coded_width;
   m_vaapiConfig.surfaceHeight = avctx->coded_height;
   m_vaapiConfig.aspect = avctx->sample_aspect_ratio;
+  m_initialAspect = GetInitialAspect(avctx->sample_aspect_ratio, avctx->width, avctx->height);
+  m_drawSize = CServiceBroker::GetDataCacheCore().GetVideoDrawSize();
+  m_hwScalingEnabled = IsHwScalingEnabled();
   m_vaapiConfig.bitDepth = avctx->bits_per_raw_sample;
   // ffmpeg's HEVC, VP9, and AV1 decoders do not set bits_per_raw_sample,
   // but they do set pix_fmt correctly (e.g. yuv420p10le for 10-bit).
@@ -838,7 +983,7 @@ void CDecoder::Close()
 
   std::unique_lock lock(m_DecoderSection);
 
-  FiniVAAPIOutput();
+  FiniVAAPIOutput(true);
 
   m_framesRef.reset();
   m_deviceRef.reset();
@@ -892,6 +1037,8 @@ long CDecoder::Release()
       CheckSuccess(vaDestroySurfaces(m_vaapiConfig.dpy, &surf, 1), "vaDestroySurfaces");
     }
   }
+  // the next video may decode in software, which never updates this
+  m_processInfo.SetVideoHwScaling(false);
   return IHardwareDecoder::Release();
 }
 
@@ -975,6 +1122,17 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
   if (result != CDVDVideoCodec::VC_NOBUFFER && result != CDVDVideoCodec::VC_NONE)
     return result;
 
+  // Follow what the renderer draws and the setting. Done before taking m_DecoderSection, as
+  // the scale target needs the gfx context lock.
+  const auto drawSize = CServiceBroker::GetDataCacheCore().GetVideoDrawSize();
+  const bool hwScalingEnabled = IsHwScalingEnabled();
+  if (drawSize != m_drawSize || hwScalingEnabled != m_hwScalingEnabled)
+  {
+    m_drawSize = drawSize;
+    m_hwScalingEnabled = hwScalingEnabled;
+    UpdateScaleTarget();
+  }
+
   std::unique_lock lock(m_DecoderSection);
 
   if (!m_vaapiConfigured)
@@ -1003,6 +1161,7 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     CVaapiDecodedPicture *pic = new CVaapiDecodedPicture();
     static_cast<ICallbackHWAccel*>(avctx->opaque)->GetPictureCommon(&(pic->DVDPic));
     m_codecControl = pic->DVDPic.iFlags & (DVD_CODEC_CTRL_HURRY | DVD_CODEC_CTRL_NO_POSTPROC);
+    m_drainFlushed = false;
     pic->videoSurface = surf;
     m_bufferStats.IncDecoded();
     CPayloadWrap<CVaapiDecodedPicture> *payload = new CPayloadWrap<CVaapiDecodedPicture>(pic);
@@ -1020,14 +1179,23 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
       msg->Release();
       return CDVDVideoCodec::VC_ERROR;
     }
+    if (msg->signal == COutputControlProtocol::DRAINED && m_drainsPending > 0)
+      m_drainsPending--;
     msg->Release();
   }
 
   bool drain = (m_codecControl & DVD_CODEC_CTRL_DRAIN);
 
   m_bufferStats.Get(decoded, processed, render, vpp);
+  // All pictures reached the postproc, which may still hold some back (e.g. the last picture of a
+  // still frame, waiting for a successor that never comes). Have them released.
+  if (drain && decoded <= 0)
+  {
+    DrainPostproc();
+    m_bufferStats.Get(decoded, processed, render, vpp);
+  }
   // if all pics are drained, break the loop by setting VC_EOF
-  if (drain && decoded <= 0 && processed <= 0 && render <= 0)
+  if (drain && decoded <= 0 && processed <= 0 && render <= 0 && m_drainsPending == 0)
     return CDVDVideoCodec::VC_EOF;
 
   while (true)
@@ -1057,14 +1225,25 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
     }
     else if (m_vaapiOutput.m_controlPort.ReceiveInMessage(&msg))
     {
-      if (msg->signal == COutputControlProtocol::STATS)
+      if (msg->signal == COutputControlProtocol::STATS ||
+          msg->signal == COutputControlProtocol::DRAINED)
       {
+        if (msg->signal == COutputControlProtocol::DRAINED && m_drainsPending > 0)
+          m_drainsPending--;
         msg->Release();
         m_bufferStats.Get(decoded, processed, render, vpp);
         if (!drain && decoded < 2 && processed < 3)
         {
           return CDVDVideoCodec::VC_BUFFER;
         }
+        if (drain && decoded <= 0)
+        {
+          DrainPostproc();
+          m_bufferStats.Get(decoded, processed, render, vpp);
+          if (processed <= 0 && render <= 0 && m_drainsPending == 0)
+            return CDVDVideoCodec::VC_EOF;
+        }
+        continue;
       }
       else
       {
@@ -1085,6 +1264,21 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
   m_DisplayState = VAAPI_ERROR;
 
   return CDVDVideoCodec::VC_ERROR;
+}
+
+bool CDecoder::HasFailed() const
+{
+  std::unique_lock lock(m_DecoderSection);
+  return m_DisplayState == VAAPI_ERROR;
+}
+
+void CDecoder::DrainPostproc()
+{
+  if (m_drainFlushed)
+    return;
+  m_drainFlushed = true;
+  m_drainsPending++;
+  m_vaapiOutput.m_controlPort.SendOutMessage(COutputControlProtocol::DRAIN);
 }
 
 CDVDVideoCodec::VCReturn CDecoder::Check(AVCodecContext* avctx)
@@ -1184,7 +1378,10 @@ void CDecoder::Reset()
     else
     {
       m_bufferStats.Reset();
+      m_vaapiOutput.m_controlPort.PurgeIn(COutputControlProtocol::DRAINED);
       m_getBufferError = 0;
+      m_drainFlushed = false;
+      m_drainsPending = 0;
     }
   }
   else
@@ -1324,46 +1521,180 @@ bool CDecoder::ConfigVAAPI()
     m_videoSurfaces.AddSurface(surfaces[i]);
   }
 
-  // initialize output
-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-  m_vaapiConfig.stats = &m_bufferStats;
-  m_bufferStats.Reset();
-  m_vaapiOutput.Start();
-  Message *reply;
-  if (m_vaapiOutput.m_controlPort.SendOutMessageSync(COutputControlProtocol::INIT, &reply, 2s,
-                                                     &m_vaapiConfig, sizeof(m_vaapiConfig)))
   {
-    bool success = reply->signal == COutputControlProtocol::ACC ? true : false;
-    if (!success)
+    // Hold the gfx lock only for output INIT. It is released at the end of
+    // this scope, before decoder/resource locks are taken.
+    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+
+    const auto [scaleWidth, scaleHeight] = GetScaleTarget();
+    m_vaapiConfig.scaleWidth = scaleWidth;
+    m_vaapiConfig.scaleHeight = scaleHeight;
+    if (m_vaapiConfig.scaleWidth > 0 && m_vaapiConfig.scaleHeight > 0)
     {
+      CLog::Log(LOGINFO, "VAAPI - hardware scaling {}x{} -> {}x{} (VPP)", m_vaapiConfig.vidWidth,
+                m_vaapiConfig.vidHeight, m_vaapiConfig.scaleWidth, m_vaapiConfig.scaleHeight);
+    }
+
+    m_vaapiConfig.stats = &m_bufferStats;
+    m_bufferStats.Reset();
+    m_vaapiOutput.Start();
+    Message* reply;
+    if (m_vaapiOutput.m_controlPort.SendOutMessageSync(COutputControlProtocol::INIT, &reply, 2s,
+                                                       &m_vaapiConfig, sizeof(m_vaapiConfig)))
+    {
+      bool success = reply->signal == COutputControlProtocol::ACC ? true : false;
+      if (!success)
+      {
+        reply->Release();
+        CLog::Log(LOGERROR, "VAAPI::{} - vaapi output returned error", __FUNCTION__);
+        m_vaapiOutput.Dispose();
+        return false;
+      }
       reply->Release();
-      CLog::Log(LOGERROR, "VAAPI::{} - vaapi output returned error", __FUNCTION__);
+    }
+    else
+    {
+      CLog::Log(LOGERROR, "VAAPI::{} - failed to init output", __FUNCTION__);
       m_vaapiOutput.Dispose();
       return false;
     }
-    reply->Release();
-  }
-  else
-  {
-    CLog::Log(LOGERROR, "VAAPI::{} - failed to init output", __FUNCTION__);
-    m_vaapiOutput.Dispose();
-    return false;
   }
 
   m_inMsgEvent.Reset();
-  m_vaapiConfigured = true;
+  {
+    std::unique_lock decoderLock(m_DecoderSection);
+    m_vaapiConfigured = true;
+  }
   m_ErrorCount = 0;
 
   return true;
 }
 
-void CDecoder::FiniVAAPIOutput()
+double CDecoder::GetInitialAspect(AVRational sar, int width, int height) const
+{
+  const double forcedAspect = m_processInfo.GetVideoForcedAspect();
+  if (forcedAspect > 0.0)
+    return forcedAspect;
+
+  if (width <= 0 || height <= 0)
+    return 0.0;
+
+  const double pixelAspect = (sar.num > 0 && sar.den > 0) ? av_q2d(sar) : 1.0;
+  return pixelAspect * width / height;
+}
+
+std::pair<int, int> CDecoder::GetScaleTarget() const
+{
+#if defined(HAS_GLES)
+  auto winSystem = CServiceBroker::GetWinSystem();
+  const int vidWidth = m_vaapiConfig.vidWidth;
+  const int vidHeight = m_vaapiConfig.vidHeight;
+  if (IsHwScalingEnabled() && winSystem && vidWidth > 0 && vidHeight > 0)
+  {
+    // Read RESOLUTION_INFO under the gfx-context lock.
+    RESOLUTION_INFO resInfo;
+    {
+      std::unique_lock gfxLock(winSystem->GetGfxContext());
+      resInfo = winSystem->GetGfxContext().GetResInfo();
+    }
+
+    // Calculate the aspect-correct destination rectangle.
+    // Screen resolutions can use non-square pixels (fPixelRatio != 1), so the
+    // on-screen aspect ratio isn't always iScreenWidth/iScreenHeight.
+    const double pixelRatio =
+        static_cast<double>(resInfo.fPixelRatio > 0.0f ? resInfo.fPixelRatio : 1.0f);
+    // The renderer fits the picture into the calibrated area, which is in GUI coordinates
+    int areaWidth = 0;
+    int areaHeight = 0;
+    if (resInfo.iWidth > 0 && resInfo.iHeight > 0)
+    {
+      areaWidth =
+          MathUtils::round_int(static_cast<double>(resInfo.Overscan.right - resInfo.Overscan.left) *
+                               resInfo.iScreenWidth / resInfo.iWidth);
+      areaHeight =
+          MathUtils::round_int(static_cast<double>(resInfo.Overscan.bottom - resInfo.Overscan.top) *
+                               resInfo.iScreenHeight / resInfo.iHeight);
+    }
+    const double screenAspect =
+        (areaHeight > 0) ? static_cast<double>(areaWidth) * pixelRatio / areaHeight : 0.0;
+
+    int destWidth = 0;
+    int destHeight = 0;
+    if (m_drawSize.sourceWidth == vidWidth && m_drawSize.sourceHeight == vidHeight)
+    {
+      destWidth = m_drawSize.width;
+      destHeight = m_drawSize.height;
+    }
+    else if (screenAspect > 0.0 && m_initialAspect > 0.0)
+    {
+      // not drawn yet: assume a plain fit
+      if (m_initialAspect > screenAspect)
+      {
+        // Fill width and letterbox vertically.
+        destWidth = areaWidth;
+        destHeight = MathUtils::round_int(destWidth * pixelRatio / m_initialAspect);
+      }
+      else
+      {
+        // Fill height and pillarbox horizontally.
+        destHeight = areaHeight;
+        destWidth = MathUtils::round_int(destHeight * m_initialAspect / pixelRatio);
+      }
+    }
+
+    // zooming far in would ask for very large surfaces
+    if (destWidth > 0 && destHeight > 0 && destWidth <= 2 * resInfo.iScreenWidth &&
+        destHeight <= 2 * resInfo.iScreenHeight)
+    {
+      // Tolerance avoids triggering hw scaling for a near-1:1 fit that only
+      // differs by integer-rounding noise (a pixel or two).
+      constexpr double SCALE_RATIO_TOLERANCE = 0.02; // ~2%
+      const double ratioW = (double)destWidth / vidWidth;
+      const double ratioH = (double)destHeight / vidHeight;
+      const bool needsScaling = std::fabs(ratioW - 1.0) > SCALE_RATIO_TOLERANCE ||
+                                std::fabs(ratioH - 1.0) > SCALE_RATIO_TOLERANCE;
+
+      CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI - scale check: vid {}x{} target {}x{} needsScaling={}",
+                vidWidth, vidHeight, destWidth, destHeight, needsScaling);
+
+      if (needsScaling)
+        return {destWidth, destHeight};
+    }
+  }
+#endif
+
+  return {0, 0};
+}
+
+void CDecoder::UpdateScaleTarget()
+{
+  if (!m_vaapiConfigured)
+    return;
+
+  const auto [scaleWidth, scaleHeight] = GetScaleTarget();
+  // a pixel of rounding, e.g. from a vertical shift, is not worth a new postprocessor
+  if ((scaleWidth > 0) == (m_vaapiConfig.scaleWidth > 0) &&
+      std::abs(scaleWidth - m_vaapiConfig.scaleWidth) <= 1 &&
+      std::abs(scaleHeight - m_vaapiConfig.scaleHeight) <= 1)
+    return;
+
+  CLog::Log(LOGINFO, "VAAPI - updating hw scale target {}x{} -> {}x{}", m_vaapiConfig.scaleWidth,
+            m_vaapiConfig.scaleHeight, scaleWidth, scaleHeight);
+  m_vaapiConfig.scaleWidth = scaleWidth;
+  m_vaapiConfig.scaleHeight = scaleHeight;
+
+  SScaleTarget target{scaleWidth, scaleHeight};
+  m_vaapiOutput.m_controlPort.SendOutMessage(COutputControlProtocol::SETSCALETARGET, &target,
+                                             sizeof(target));
+}
+
+void CDecoder::FiniVAAPIOutput(bool force)
 {
   if (!m_vaapiConfigured)
     return;
 
   // uninit output
-  m_vaapiOutput.Dispose();
+  m_vaapiOutput.Dispose(force);
   m_vaapiConfigured = false;
 
   // destroy surfaces
@@ -1438,6 +1769,7 @@ void CDecoder::Register(IVaapiWinSystem* winSystem, bool /*deepColor*/)
   m_nvdecDriver = vendor && StringUtils::StartsWith(vendor, "VA-API NVDEC driver");
 
   CDVDFactoryCodec::RegisterHWAccel("vaapi", CDecoder::Create);
+  const bool isIntel = IsIntelVaDriver(config.context->GetDisplay());
   config.context->Release(nullptr);
 
   auto settingsComponent = CServiceBroker::GetSettingsComponent();
@@ -1448,16 +1780,30 @@ void CDecoder::Register(IVaapiWinSystem* winSystem, bool /*deepColor*/)
   if (!settings)
     return;
 
-  constexpr std::array<const char*, 10> vaapiSettings = {
-      SETTING_VIDEOPLAYER_USEVAAPI,     SETTING_VIDEOPLAYER_USEVAAPIMPEG4,
-      SETTING_VIDEOPLAYER_USEVAAPIVC1,  SETTING_VIDEOPLAYER_USEVAAPIMPEG2,
-      SETTING_VIDEOPLAYER_USEVAAPIVP8,  SETTING_VIDEOPLAYER_USEVAAPIVP9,
-      SETTING_VIDEOPLAYER_USEVAAPIHEVC, SETTING_VIDEOPLAYER_PREFERVAAPIRENDER,
-      SETTING_VIDEOPLAYER_USEVAAPIAV1,  SETTING_VIDEOPLAYER_USEVAAPIAVC};
+  constexpr std::array<std::string_view, 12> vaapiSettings = {
+      SETTING_VIDEOPLAYER_USEVAAPI,       SETTING_VIDEOPLAYER_USEVAAPIMPEG4,
+      SETTING_VIDEOPLAYER_USEVAAPIVC1,    SETTING_VIDEOPLAYER_USEVAAPIMPEG2,
+      SETTING_VIDEOPLAYER_USEVAAPIVP8,    SETTING_VIDEOPLAYER_USEVAAPIVP9,
+      SETTING_VIDEOPLAYER_USEVAAPIHEVC,   SETTING_VIDEOPLAYER_PREFERVAAPIRENDER,
+      SETTING_VIDEOPLAYER_USEVAAPIAV1,    SETTING_VIDEOPLAYER_USEVAAPIAVC,
+      SETTING_VIDEOPLAYER_VAAPIHWSCALING, SETTING_VIDEOPLAYER_VAAPIHWSCALINGQUALITY};
+
+  // both scaling settings require GLES and do not exist in other builds
+#if defined(HAS_GLES)
+  const bool isGbm = IsGbmWindowSystem();
+#else
+  const bool isGbm = false;
+#endif
 
   for (const auto vaapiSetting : vaapiSettings)
   {
-    auto setting = settings->GetSetting(vaapiSetting);
+    if (!isGbm && vaapiSetting == SETTING_VIDEOPLAYER_VAAPIHWSCALING)
+      continue;
+
+    if ((!isGbm || !isIntel) && vaapiSetting == SETTING_VIDEOPLAYER_VAAPIHWSCALINGQUALITY)
+      continue;
+
+    auto setting = settings->GetSetting(std::string(vaapiSetting));
     if (!setting)
     {
       CLog::Log(LOGERROR, "Failed to load setting for: {}", vaapiSetting);
@@ -1683,7 +2029,7 @@ COutput::~COutput()
   Dispose();
 }
 
-void COutput::Dispose()
+void COutput::Dispose(bool force)
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   m_bStop = true;
@@ -1691,6 +2037,30 @@ void COutput::Dispose()
   StopThread();
   m_controlPort.Purge();
   m_dataPort.Purge();
+
+  if (force && !m_discardedPostprocs.empty())
+  {
+    // Pictures still away point at these postprocs; release them first.
+    ReleaseOutstandingPictures();
+
+    if (!m_discardedPostprocs.empty())
+    {
+      CLog::Log(LOGWARNING, "VAAPI output: force-releasing {} postproc(s) still awaiting disposal",
+                m_discardedPostprocs.size());
+      m_discardedPostprocs.clear();
+    }
+  }
+}
+
+void COutput::ReleaseOutstandingPictures()
+{
+  for (auto& pic : m_bufferPool->processedPicsAway)
+    ReleaseProcessedPicture(pic);
+  m_bufferPool->processedPicsAway.clear();
+
+  for (auto& pic : m_bufferPool->processedPics)
+    ReleaseProcessedPicture(pic);
+  m_bufferPool->processedPics.clear();
 }
 
 void COutput::OnStartup()
@@ -1741,6 +2111,9 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case COutputControlProtocol::FLUSH:
           msg->Reply(COutputControlProtocol::ACC);
+          return;
+        case COutputControlProtocol::DRAIN:
+          m_controlPort.SendInMessage(COutputControlProtocol::DRAINED);
           return;
         case COutputControlProtocol::PRECLEANUP:
           msg->Reply(COutputControlProtocol::ACC);
@@ -1812,6 +2185,11 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
           msg->Reply(COutputControlProtocol::ACC);
           m_state = O_TOP_CONFIGURED_IDLE;
           return;
+        case COutputControlProtocol::DRAIN:
+          m_drainRequests++;
+          m_draining = true;
+          m_extTimeout = 0ms;
+          return;
         case COutputControlProtocol::PRECLEANUP:
           Flush();
           ReleaseBufferPool(true);
@@ -1819,6 +2197,20 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
           m_state = O_TOP_UNCONFIGURED;
           m_extTimeout = 10s;
           return;
+        case COutputControlProtocol::SETSCALETARGET:
+        {
+          // Defer postproc recreation until the IDLE state.
+          SScaleTarget* target = reinterpret_cast<SScaleTarget*>(msg->data);
+          if (target &&
+              (target->width != m_config.scaleWidth || target->height != m_config.scaleHeight))
+          {
+            m_config.scaleWidth = target->width;
+            m_config.scaleHeight = target->height;
+            m_scaleTargetChanged = true;
+          }
+          m_extTimeout = 0ms;
+          return;
+        }
         default:
           break;
         }
@@ -1861,6 +2253,37 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case COutputControlProtocol::TIMEOUT:
+          if (m_scaleTargetChanged)
+          {
+            m_scaleTargetChanged = false;
+            // software deinterlacing doesn't scale and would lose the frame it holds back
+            const bool softwareDeint = m_pp && !m_pp->UseVideoSurface() &&
+                                       !m_pp->UpdateDeintMethod(VS_INTERLACEMETHOD_NONE);
+            if (m_pp && !softwareDeint)
+            {
+              CLog::Log(LOGDEBUG, LOGVIDEO,
+                        "VAAPI output: scale target changed, discarding postproc");
+              std::shared_ptr<CPostproc> pp(m_pp);
+              m_discardedPostprocs.push_back(pp);
+              m_pp->Discard(this, &COutput::ReadyForDisposal);
+              m_pp = nullptr;
+              SetDeintLabel(m_config, "unknown");
+            }
+          }
+          if (m_hwScalingRetryPending)
+          {
+            m_hwScalingRetryPending = false;
+            if (m_pp)
+            {
+              CLog::Log(LOGDEBUG, LOGVIDEO,
+                        "VAAPI output: retrying hw scaling, discarding postproc");
+              std::shared_ptr<CPostproc> pp(m_pp);
+              m_discardedPostprocs.push_back(pp);
+              m_hwScalingRetryDiscardedPp = m_pp;
+              m_pp->Discard(this, &COutput::ReadyForDisposal);
+              m_pp = nullptr;
+            }
+          }
           ProcessSyncPicture();
           m_extTimeout = 100ms;
           if (HasWork())
@@ -1881,7 +2304,14 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case COutputControlProtocol::TIMEOUT:
-          if (PreferPP())
+          if (m_draining && !DrainStep())
+          {
+            m_draining = false;
+            for (; m_drainRequests > 0; m_drainRequests--)
+              m_controlPort.SendInMessage(COutputControlProtocol::DRAINED);
+          }
+
+          if (PreferPP() && !m_draining)
           {
             m_currentPicture = m_bufferPool->decodedPics.front();
             m_bufferPool->decodedPics.pop_front();
@@ -1899,7 +2329,7 @@ void COutput::StateMachine(int signal, Protocol *port, Message *msg)
           }
           else
             m_state = O_TOP_CONFIGURED_IDLE;
-          m_extTimeout = 100ms;
+          m_extTimeout = m_draining ? 10ms : 100ms;
           return;
         default:
           break;
@@ -2092,7 +2522,7 @@ bool COutput::Init()
   std::list<EINTERLACEMETHOD> deintMethods;
   deintMethods.assign(m_diMethods.diMethods, m_diMethods.diMethods + m_diMethods.numDiMethods);
   m_config.processInfo->UpdateDeinterlacingMethods(deintMethods);
-  m_config.processInfo->SetDeinterlacingMethodDefault(EINTERLACEMETHOD::VS_INTERLACEMETHOD_VAAPI_BOB);
+  m_config.processInfo->SetDeinterlacingMethodDefault(EINTERLACEMETHOD::VS_INTERLACEMETHOD_VAAPI_MACI);
 
   m_seenInterlaced = false;
 
@@ -2120,6 +2550,10 @@ bool COutput::Uninit()
 
 void COutput::Flush()
 {
+  m_draining = false;
+  m_drainActive = false;
+  m_drainRequests = 0;
+
   Message *msg;
   while (m_dataPort.ReceiveOutMessage(&msg))
   {
@@ -2169,8 +2603,40 @@ void COutput::Flush()
     m_pp->Flush();
 }
 
+bool COutput::DrainStep()
+{
+  if (!m_pp)
+    return false;
+
+  while (true)
+  {
+    if (!m_drainActive)
+    {
+      if (!m_pp->Drain())
+        return false;
+      m_drainActive = true;
+    }
+
+    CVaapiProcessedPicture outPic;
+    if (m_pp->Filter(outPic))
+    {
+      m_bufferPool->processedPics.push_back(outPic);
+      m_config.stats->IncProcessed();
+      continue;
+    }
+
+    if (m_pp->DrainBlocked())
+      return true;
+
+    m_drainActive = false;
+  }
+}
+
 bool COutput::HasWork()
 {
+  if (m_draining)
+    return true;
+
   // send a pic to renderer
   if (m_bufferPool->HasFree() && !m_bufferPool->processedPics.empty())
     return true;
@@ -2205,6 +2671,29 @@ bool COutput::PreferPP()
   return false;
 }
 
+bool COutput::WantsHwScaling() const
+{
+  return m_config.scaleWidth > 0 && m_config.scaleHeight > 0;
+}
+
+bool COutput::IsHwScalingBlocked()
+{
+  const size_t blockingCount =
+      std::count_if(m_discardedPostprocs.begin(), m_discardedPostprocs.end(),
+                    [this](const std::shared_ptr<CPostproc>& p)
+                    { return p.get() != m_hwScalingRetryDiscardedPp; });
+  m_hwScalingRetryDiscardedPp = nullptr;
+
+  const bool blocked = WantsHwScaling() && blockingCount > 0;
+  if (blocked)
+  {
+    CLog::Log(LOGWARNING,
+              "VAAPI output: hw scaling deferred - {} postproc(s) still awaiting disposal",
+              blockingCount);
+  }
+  return blocked;
+}
+
 void COutput::InitCycle()
 {
   uint64_t latency;
@@ -2225,7 +2714,7 @@ void COutput::InitCycle()
       method != VS_INTERLACEMETHOD_NONE)
   {
     if (!m_config.processInfo->Supports(method))
-      method = VS_INTERLACEMETHOD_VAAPI_BOB;
+      method = VS_INTERLACEMETHOD_VAAPI_MACI;
 
     if (m_pp && !m_pp->UpdateDeintMethod(method))
     {
@@ -2238,20 +2727,39 @@ void COutput::InitCycle()
     }
     if (!m_pp)
     {
+      bool preInitOk;
       if (method == VS_INTERLACEMETHOD_DEINTERLACE ||
+          method == VS_INTERLACEMETHOD_DEINTERLACE_ALL ||
           method == VS_INTERLACEMETHOD_RENDER_BOB)
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing ffmpeg postproc");
         m_pp = new CFFmpegPostproc();
         m_config.stats->SetVpp(false);
+        preInitOk = m_pp->PreInit(m_config);
+        m_hwScalingSuppressed = false;
       }
       else
       {
+        const bool hwScalingBlocked = IsHwScalingBlocked();
+
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing vaapi postproc");
         m_pp = new CVppPostproc();
         m_config.stats->SetVpp(true);
+
+        const int savedScaleWidth = m_config.scaleWidth;
+        const int savedScaleHeight = m_config.scaleHeight;
+        if (hwScalingBlocked)
+        {
+          m_config.scaleWidth = 0;
+          m_config.scaleHeight = 0;
+        }
+        preInitOk = m_pp->PreInit(m_config);
+        m_config.scaleWidth = savedScaleWidth;
+        m_config.scaleHeight = savedScaleHeight;
+        m_hwScalingSuppressed = hwScalingBlocked;
       }
-      if (m_pp->PreInit(m_config))
+
+      if (preInitOk)
       {
         m_pp->Init(method);
       }
@@ -2281,18 +2789,30 @@ void COutput::InitCycle()
     {
       const bool preferVaapiRender = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
           SETTING_VIDEOPLAYER_PREFERVAAPIRENDER);
+      // Hardware scaling requires the VAAPI VPP pipeline.
+      const bool wantsHwScaling = WantsHwScaling();
+      const bool hwScalingBlocked = IsHwScalingBlocked();
 
-      m_config.stats->SetVpp(false);
-      if (!preferVaapiRender)
+      if (wantsHwScaling && !hwScalingBlocked)
+      {
+        CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing vaapi postproc for hw scaling");
+        m_pp = new CVppPostproc();
+        m_config.stats->SetVpp(true);
+      }
+      // while scaling is only postponed, stay on VAAPI surfaces so the renderer is kept
+      else if (!preferVaapiRender && !wantsHwScaling)
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing ffmpeg postproc");
         m_pp = new CFFmpegPostproc();
+        m_config.stats->SetVpp(false);
       }
       else
       {
         CLog::Log(LOGDEBUG, LOGVIDEO, "VAAPI output: Initializing skip postproc");
         m_pp = new CSkipPostproc();
+        m_config.stats->SetVpp(false);
       }
+      m_hwScalingSuppressed = wantsHwScaling && hwScalingBlocked;
       if (m_pp->PreInit(m_config))
       {
         m_pp->Init(method);
@@ -2313,6 +2833,8 @@ void COutput::InitCycle()
     if (m_pp->PreInit(m_config))
       m_pp->Init(method);
   }
+
+  m_config.processInfo->SetVideoHwScaling(m_pp && m_pp->IsHwScaling());
 }
 
 CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
@@ -2321,9 +2843,8 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
   retPic = m_bufferPool->GetVaapi();
   retPic->DVDPic.SetParams(pic.DVDPic);
 
-  // Stamp the surface fourcc so renderers can dispatch sampling per-fourcc
-  // (NV12/P010/P012/P016 semi-planar vs YUY2/Y210 packed).
-  pic.fourcc = m_config.pixelFormat;
+  if (pic.fourcc == 0)
+    pic.fourcc = m_config.pixelFormat;
 
   if (!pic.source)
   {
@@ -2345,6 +2866,8 @@ CVaapiRenderPicture* COutput::ProcessPicture(CVaapiProcessedPicture &pic)
     av_frame_move_ref(retPic->avFrame, pic.frame);
     pic.source->ClearRef(pic);
     retPic->procPic.videoSurface = VA_INVALID_ID;
+    retPic->procPic.outWidth = 0;
+    retPic->procPic.outHeight = 0;
   }
 
   retPic->DVDPic.dts = DVD_NOPTS_VALUE;
@@ -2439,6 +2962,15 @@ void COutput::ReadyForDisposal(CPostproc *pp)
       m_discardedPostprocs.erase(it);
       break;
     }
+  }
+
+  if (m_discardedPostprocs.empty() && m_hwScalingSuppressed && m_pp && m_config.scaleWidth > 0 &&
+      m_config.scaleHeight > 0)
+  {
+    CLog::Log(LOGDEBUG, LOGVIDEO,
+              "VAAPI output: retrying hw scaling now that pending postproc disposal has completed");
+    m_hwScalingSuppressed = false;
+    m_hwScalingRetryPending = true;
   }
 }
 
@@ -2547,28 +3079,55 @@ bool CVppPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
     return false;
   }
 
+  unsigned int format = VA_RT_FORMAT_YUV420;
+  m_outFourcc = VA_FOURCC_NV12;
+  const auto fmtIt = std::find_if(
+      std::begin(kVaFormatTable), std::end(kVaFormatTable), [&config](const VaFormatEntry& e)
+      { return static_cast<std::int32_t>(e.vaFourcc) == config.pixelFormat; });
+  if (fmtIt != std::end(kVaFormatTable))
+  {
+    format = fmtIt->vaRtFormat;
+    m_outFourcc = static_cast<std::int32_t>(fmtIt->vaFourcc);
+  }
+  else if (m_config.profile == VAProfileHEVCMain10)
+  {
+    format = VA_RT_FORMAT_YUV420_10BPP;
+    m_outFourcc = VA_FOURCC_P010;
+  }
+
   VASurfaceAttrib attribs[1], *attrib;
   attrib = attribs;
   attrib->flags = VA_SURFACE_ATTRIB_SETTABLE;
   attrib->type = VASurfaceAttribPixelFormat;
   attrib->value.type = VAGenericValueTypeInteger;
-  attrib->value.value.i = VA_FOURCC_NV12;
+  attrib->value.value.i = m_outFourcc;
+
+  // Use the VPP target size when scaling.
+  m_scalingRequested = (config.scaleWidth > 0 && config.scaleHeight > 0);
+  if (m_scalingRequested)
+  {
+    m_scaleWidth = config.scaleWidth;
+    m_scaleHeight = config.scaleHeight;
+    // Only needed when scaling; skips a vendor string query and a settings read
+    // for a deinterlace-only VPP.
+    m_scalingFilterFlags = GetHwScalingFilterFlags(m_config.dpy);
+  }
+  else
+  {
+    m_scaleWidth = m_config.surfaceWidth;
+    m_scaleHeight = m_config.surfaceHeight;
+  }
 
   // create surfaces
   VASurfaceID surfaces[32];
-  unsigned int format = VA_RT_FORMAT_YUV420;
-  if (m_config.profile == VAProfileHEVCMain10)
-  {
-    format = VA_RT_FORMAT_YUV420_10BPP;
-    attrib->value.value.i = VA_FOURCC_P010;
-  }
   int nb_surfaces = NUM_RENDER_PICS;
-  if (!CheckSuccess(
-      vaCreateSurfaces(m_config.dpy, format, m_config.surfaceWidth, m_config.surfaceHeight,
-          surfaces, nb_surfaces,
-          attribs, 1), "vaCreateSurfaces"))
+  if (!CheckSuccess(vaCreateSurfaces(m_config.dpy, format, m_scaleWidth, m_scaleHeight, surfaces,
+                                     nb_surfaces, attribs, 1),
+                    "vaCreateSurfaces"))
   {
-    CLog::Log(LOGDEBUG, LOGVIDEO, "CVppPostproc::PreInit  - VPP init failed in vaCreateSurfaces");
+    CLog::Log(LOGDEBUG, LOGVIDEO,
+              "CVppPostproc::PreInit  - VPP init failed in vaCreateSurfaces (fourcc {:#x})",
+              m_outFourcc);
 
     return false;
   }
@@ -2578,15 +3137,31 @@ bool CVppPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
   }
 
   // create vaapi decoder context
-  if (!CheckSuccess(
-      vaCreateContext(m_config.dpy, m_configId, m_config.surfaceWidth, m_config.surfaceHeight, 0,
-          surfaces,
-          nb_surfaces, &m_contextId), "vaCreateContext"))
+  if (!CheckSuccess(vaCreateContext(m_config.dpy, m_configId, m_scaleWidth, m_scaleHeight, 0,
+                                    surfaces, nb_surfaces, &m_contextId),
+                    "vaCreateContext"))
   {
     m_contextId = VA_INVALID_ID;
     CLog::Log(LOGDEBUG, LOGVIDEO, "CVppPostproc::PreInit  - VPP init failed in vaCreateContext");
 
     return false;
+  }
+
+  if (m_scalingRequested)
+  {
+    VAProcPipelineCaps caps{};
+    if (CheckSuccess(vaQueryVideoProcPipelineCaps(m_config.dpy, m_contextId, nullptr, 0, &caps),
+                     "vaQueryVideoProcPipelineCaps"))
+    {
+      const auto supportsExplicit = [](const VAProcColorStandardType* standards, uint32_t count)
+      {
+        return standards && std::find(standards, standards + count, VAProcColorStandardExplicit) !=
+                                standards + count;
+      };
+      m_explicitColorStandard =
+          supportsExplicit(caps.input_color_standards, caps.num_input_color_standards) &&
+          supportsExplicit(caps.output_color_standards, caps.num_output_color_standards);
+    }
   }
 
   VAProcFilterType filters[VAProcFilterCount];
@@ -2644,6 +3219,8 @@ bool CVppPostproc::Init(EINTERLACEMETHOD method)
   m_backwardRefs = 0;
   m_currentIdx = 0;
   m_frameCount = 0;
+  m_lastOutIdx = -1;
+  m_drainIdx = -1;
   m_vppMethod = VS_INTERLACEMETHOD_AUTO;
 
   return UpdateDeintMethod(method);
@@ -2760,12 +3337,15 @@ bool CVppPostproc::AddPicture(CVaapiDecodedPicture &pic)
   m_decodedPics.push_front(pic);
   m_frameCount++;
   m_step = 0;
-  m_config.stats->SetCanSkipDeint(true);
+  // without a deinterlacer there is no step to skip, so the decoder has to drop frames
+  m_config.stats->SetCanSkipDeint(m_vppMethod != VS_INTERLACEMETHOD_NONE);
   return true;
 }
 
 bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
 {
+  m_drainBlocked = false;
+
   if (m_step>1)
   {
     Advance();
@@ -2776,17 +3356,20 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
   VASurfaceID surf = m_videoSurfaces.GetFree(VA_INVALID_SURFACE);
   if (surf == VA_INVALID_SURFACE)
   {
-    CLog::Log(LOGERROR, "VAAPI - VPP - no free render target");
+    if (m_drainIdx >= 0)
+      m_drainBlocked = true;
+    else
+      CLog::Log(LOGERROR, "VAAPI - VPP - no free render target");
     return false;
   }
   // clear reference in case we return false
   m_videoSurfaces.ClearReference(surf);
 
   // move window of frames we are looking at to account for backward (=future) refs
-  const auto currentIdx = m_currentIdx - m_backwardRefs;
+  const auto currentIdx = (m_drainIdx >= 0) ? m_drainIdx : m_currentIdx - m_backwardRefs;
 
   // make sure we have all needed forward refs
-  if ((currentIdx - m_forwardRefs) < m_decodedPics.back().index)
+  if (m_drainIdx < 0 && (currentIdx - m_forwardRefs) < m_decodedPics.back().index)
   {
     Advance();
     return false;
@@ -2834,15 +3417,34 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
   }
   memset(pipelineParams, 0, sizeof(VAProcPipelineParameterBuffer));
 
-  inputRegion.x = outputRegion.x = 0;
-  inputRegion.y = outputRegion.y = 0;
-  inputRegion.width = outputRegion.width = m_config.surfaceWidth;
-  inputRegion.height = outputRegion.height = m_config.surfaceHeight;
+  const bool scaling = m_scalingRequested;
+
+  inputRegion.x = 0;
+  inputRegion.y = 0;
+  outputRegion.x = 0;
+  outputRegion.y = 0;
+  if (scaling)
+  {
+    // Scale only the visible decoded picture, not codec padding.
+    inputRegion.width = m_config.vidWidth;
+    inputRegion.height = m_config.vidHeight;
+    outputRegion.width = m_scaleWidth;
+    outputRegion.height = m_scaleHeight;
+  }
+  else
+  {
+    inputRegion.width = m_config.surfaceWidth;
+    inputRegion.height = m_config.surfaceHeight;
+    outputRegion.width = m_config.surfaceWidth;
+    outputRegion.height = m_config.surfaceHeight;
+  }
 
   pipelineParams->output_region = &outputRegion;
   pipelineParams->surface_region = &inputRegion;
   pipelineParams->output_background_color = 0xff000000;
-  pipelineParams->filter_flags = 0;
+  pipelineParams->filter_flags = scaling ? m_scalingFilterFlags : 0;
+  if (scaling)
+    SetScalingColorProperties(*pipelineParams, it->DVDPic, m_explicitColorStandard);
 
   VASurfaceID forwardRefs[32];
   VASurfaceID backwardRefs[32];
@@ -2949,18 +3551,34 @@ bool CVppPostproc::Filter(CVaapiProcessedPicture &outPic)
     return false;
   }
 
+  if (m_step == 0)
+    m_lastOutIdx = currentIdx;
   m_step++;
   outPic.videoSurface = m_videoSurfaces.GetFree(surf);
   outPic.source = this;
+  outPic.fourcc = m_outFourcc;
   outPic.DVDPic.iFlags &= ~(DVP_FLAG_TOP_FIELD_FIRST |
                             DVP_FLAG_REPEAT_TOP_FIELD |
                             DVP_FLAG_INTERLACED);
+  if (scaling)
+  {
+    outPic.outWidth = m_scaleWidth;
+    outPic.outHeight = m_scaleHeight;
+  }
+  else
+  {
+    outPic.outWidth = 0;
+    outPic.outHeight = 0;
+  }
 
   return true;
 }
 
 void CVppPostproc::Advance()
 {
+  if (m_drainIdx >= 0)
+    return;
+
   m_currentIdx++;
 
   // release all unneeded refs
@@ -2994,6 +3612,26 @@ void CVppPostproc::Flush()
     m_config.videoSurfaces->ClearRender(it->videoSurface);
     it = m_decodedPics.erase(it);
   }
+  m_lastOutIdx = m_frameCount - 1;
+  m_drainIdx = -1;
+}
+
+bool CVppPostproc::Drain()
+{
+  const int next = (m_drainIdx >= 0 ? m_drainIdx : m_lastOutIdx) + 1;
+  if (next >= m_frameCount)
+  {
+    if (m_drainIdx >= 0)
+    {
+      Flush();
+      m_currentIdx = m_frameCount;
+    }
+    return false;
+  }
+
+  m_drainIdx = next;
+  m_step = 0;
+  return true;
 }
 
 bool CVppPostproc::DoesSync()
@@ -3106,6 +3744,7 @@ bool CFFmpegPostproc::PreInit(CVaapiConfig &config, SDiMethods *methods)
     if (methods)
     {
       methods->diMethods[methods->numDiMethods++] = VS_INTERLACEMETHOD_DEINTERLACE;
+      methods->diMethods[methods->numDiMethods++] = VS_INTERLACEMETHOD_DEINTERLACE_ALL;
       methods->diMethods[methods->numDiMethods++] = VS_INTERLACEMETHOD_RENDER_BOB;
     }
   }
@@ -3185,11 +3824,13 @@ bool CFFmpegPostproc::Init(EINTERLACEMETHOD method)
   inputs->pad_idx = 0;
   inputs->next    = NULL;
 
-  if (method == VS_INTERLACEMETHOD_DEINTERLACE)
+  if (method == VS_INTERLACEMETHOD_DEINTERLACE || method == VS_INTERLACEMETHOD_DEINTERLACE_ALL)
   {
-    std::string filter;
-
-    filter = "bwdif=1:-1";
+    // send_field (double rate), automatic parity. By default only frames flagged as interlaced
+    // are deinterlaced, DEINTERLACE_ALL keeps the old behaviour of processing every frame.
+    const bool flaggedOnly = (method == VS_INTERLACEMETHOD_DEINTERLACE);
+    std::string filter = StringUtils::Format("bwdif=mode=send_field:parity=auto:deint={}",
+                                             flaggedOnly ? "interlaced" : "all");
 
     if (avfilter_graph_parse_ptr(m_pFilterGraph, filter.c_str(), &inputs, &outputs, NULL) < 0)
     {
@@ -3208,7 +3849,7 @@ bool CFFmpegPostproc::Init(EINTERLACEMETHOD method)
       return false;
     }
 
-    SetDeintLabel(m_config, "bwdif");
+    SetDeintLabel(m_config, flaggedOnly ? "bwdif" : "bwdif (all frames)");
   }
   else if (method == VS_INTERLACEMETHOD_RENDER_BOB ||
            method == VS_INTERLACEMETHOD_NONE)
@@ -3241,6 +3882,14 @@ bool CFFmpegPostproc::AddPicture(CVaapiDecodedPicture &inPic)
   }
   m_DVDPic.SetParams(inPic.DVDPic);
   bool result = false;
+
+  // The graph was drained (see Drain()) and is spent, start a new one
+  if (m_graphEof)
+  {
+    Close();
+    if (!Init(m_diMethod))
+      goto error;
+  }
 
   if (!CheckSuccess(vaSyncSurface(m_config.dpy, surf), "vaSyncSurface"))
     goto error;
@@ -3288,13 +3937,14 @@ bool CFFmpegPostproc::AddPicture(CVaapiDecodedPicture &inPic)
   CheckSuccess(vaUnmapBuffer(m_config.dpy, image.buf), "vaUnmapBuffer");
   CheckSuccess(vaDestroyImage(m_config.dpy, image.image_id), "vaDestroyImage");
 
-  if (m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE)
+  if (UsesBwdif())
   {
     if (!m_pFilterIn || av_buffersrc_add_frame(m_pFilterIn, m_pFilterFrameIn) < 0)
     {
       CLog::Log(LOGERROR, "CFFmpegPostproc::AddPicture - av_buffersrc_add_frame");
       goto error;
     }
+    m_graphFed = true;
   }
   else if (m_diMethod == VS_INTERLACEMETHOD_RENDER_BOB ||
            m_diMethod == VS_INTERLACEMETHOD_NONE)
@@ -3314,7 +3964,7 @@ error:
 bool CFFmpegPostproc::Filter(CVaapiProcessedPicture &outPic)
 {
   outPic.DVDPic.SetParams(m_DVDPic);
-  if (m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE)
+  if (UsesBwdif())
   {
     int result;
     result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrameOut);
@@ -3379,6 +4029,8 @@ void CFFmpegPostproc::Close()
   }
   m_pFilterIn = nullptr;
   m_pFilterOut = nullptr;
+  m_graphFed = false;
+  m_graphEof = false;
 
   av_frame_unref(m_pFilterFrameIn);
   av_frame_unref(m_pFilterFrameOut);
@@ -3397,6 +4049,23 @@ bool CFFmpegPostproc::UpdateDeintMethod(EINTERLACEMETHOD method)
 {
   /// \todo switching between certain methods could be done without deinit/init
   return (m_diMethod == method);
+}
+
+bool CFFmpegPostproc::Drain()
+{
+  // bwdif holds back every picture until its successor has arrived. Sending EOF makes it release
+  // the last one. The graph can't take pictures afterwards, AddPicture() rebuilds it.
+  if (m_diMethod != VS_INTERLACEMETHOD_DEINTERLACE || !m_graphFed || m_graphEof || !m_pFilterIn)
+    return false;
+
+  if (av_buffersrc_add_frame(m_pFilterIn, nullptr) < 0)
+  {
+    CLog::Log(LOGERROR, "CFFmpegPostproc::Drain - av_buffersrc_add_frame");
+    return false;
+  }
+  m_graphFed = false;
+  m_graphEof = true;
+  return true;
 }
 
 bool CFFmpegPostproc::DoesSync()

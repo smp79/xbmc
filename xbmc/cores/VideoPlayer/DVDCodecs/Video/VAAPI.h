@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDVideoCodec.h"
+#include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoSettings.h"
 #include "threads/CriticalSection.h"
@@ -20,6 +21,7 @@
 
 #include "platform/linux/sse4/DllLibSSE4.h"
 
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -206,6 +208,9 @@ struct CVaapiConfig
   // pictures so the renderer can pick its sampling path per-fourcc without
   // re-inspecting the surface.
   std::int32_t pixelFormat{};
+  // VPP output size. 0/0 disables scaling.
+  int scaleWidth{};
+  int scaleHeight{};
   // owned by CDecoder; a plain pointer as the config is passed as a raw message payload
   CVaapiDeintLabelGate* deintLabelGate{nullptr};
 };
@@ -253,6 +258,8 @@ struct CVaapiProcessedPicture
     source = rhs.source;
     crop = rhs.crop;
     fourcc = rhs.fourcc;
+    outWidth = rhs.outWidth;
+    outHeight = rhs.outHeight;
     return *this;
   };
 
@@ -262,9 +269,12 @@ struct CVaapiProcessedPicture
   int id;
   CPostproc *source = nullptr;
   bool crop = false;
-  // VA fourcc of the underlying surface. Set by COutput from
-  // CVaapiConfig::pixelFormat.
+  // VA fourcc of the underlying surface. Set by CVppPostproc to its output format,
+  // else by COutput from CVaapiConfig::pixelFormat.
   std::int32_t fourcc{};
+  // Actual output surface size. 0/0 uses the decoded picture size.
+  unsigned int outWidth{0};
+  unsigned int outHeight{0};
 };
 
 class CVaapiRenderPicture : public CVideoBuffer
@@ -296,15 +306,26 @@ public:
   {
     INIT,
     FLUSH,
+    DRAIN,
     PRECLEANUP,
     TIMEOUT,
+    // Scale target changed (display mode or picture geometry); payload is SScaleTarget.
+    SETSCALETARGET,
   };
   enum InSignal
   {
     ACC,
     ERROR,
     STATS,
+    DRAINED,
   };
+};
+
+// Payload for SETSCALETARGET.
+struct SScaleTarget
+{
+  int width;
+  int height;
 };
 
 class COutputDataProtocol : public Protocol
@@ -349,7 +370,7 @@ public:
   COutput(CDecoder &decoder, CEvent *inMsgEvent);
   ~COutput() override;
   void Start();
-  void Dispose();
+  void Dispose(bool force = false);
   COutputControlProtocol m_controlPort;
   COutputDataProtocol m_dataPort;
 protected:
@@ -358,6 +379,7 @@ protected:
   void Process() override;
   void StateMachine(int signal, Protocol *port, Message *msg);
   bool HasWork();
+  bool DrainStep();
   bool PreferPP();
   void InitCycle();
   CVaapiRenderPicture* ProcessPicture(CVaapiProcessedPicture &pic);
@@ -366,6 +388,9 @@ protected:
   void ProcessReturnProcPicture(int id);
   void ProcessSyncPicture();
   void ReleaseProcessedPicture(CVaapiProcessedPicture &pic);
+  void ReleaseOutstandingPictures();
+  bool WantsHwScaling() const;
+  bool IsHwScalingBlocked();
   bool Init();
   bool Uninit();
   void Flush();
@@ -376,6 +401,9 @@ protected:
   CEvent *m_inMsgEvent;
   int m_state;
   bool m_bStateMachineSelfTrigger;
+  bool m_draining = false;
+  bool m_drainActive = false;
+  int m_drainRequests = 0;
   CDecoder &m_vaapi;
 
   // extended state variables for state machine
@@ -388,6 +416,10 @@ protected:
   CPostproc *m_pp;
   std::list<std::shared_ptr<CPostproc>> m_discardedPostprocs;
   SDiMethods m_diMethods;
+  bool m_scaleTargetChanged{false};
+  bool m_hwScalingSuppressed{false};
+  bool m_hwScalingRetryPending{false};
+  CPostproc* m_hwScalingRetryDiscardedPp{nullptr};
 };
 
 //-----------------------------------------------------------------------------
@@ -544,13 +576,11 @@ public:
 // VAAPI main class
 //-----------------------------------------------------------------------------
 
-class CDecoder
- : public IHardwareDecoder
+class CDecoder : public IHardwareDecoder
 {
    friend class CVaapiBufferPool;
 
 public:
-
   explicit CDecoder(CProcessInfo& processInfo);
   ~CDecoder() override;
 
@@ -565,6 +595,7 @@ public:
   unsigned GetAllowedReferences() override { return 4; }
 
   CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) override;
+  bool HasFailed() const override;
   const std::string Name() override { return "vaapi"; }
   void SetCodecControl(int flags) override;
 
@@ -583,11 +614,20 @@ public:
 protected:
   void SetWidthHeight(int width, int height);
   bool ConfigVAAPI();
+
+  // Returns the VPP scaling target (width, height), or 0/0 if disabled. This is the size
+  // the renderer draws the frame at, or before it has, a fit of initialAspect to the screen.
+  std::pair<int, int> GetScaleTarget() const;
+  // Display aspect by the player's rule: a forced stream aspect wins over frame SAR.
+  double GetInitialAspect(AVRational sar, int width, int height) const;
+  void UpdateScaleTarget();
+
   bool CheckStatus(VAStatus vdp_st, int line);
-  void FiniVAAPIOutput();
+  void FiniVAAPIOutput(bool force = false);
   void ReturnRenderPicture(CVaapiRenderPicture *renderPic);
   long ReleasePicReference();
   bool CheckSuccess(VAStatus status, const std::string& function);
+  void DrainPostproc();
 
   enum EDisplayState
   { VAAPI_OPEN
@@ -595,7 +635,7 @@ protected:
   , VAAPI_LOST
   , VAAPI_ERROR
   } m_DisplayState;
-  CCriticalSection m_DecoderSection;
+  mutable CCriticalSection m_DecoderSection;
   CEvent m_DisplayEvent;
   int m_ErrorCount;
 
@@ -605,12 +645,19 @@ protected:
   CVideoSurfaces m_videoSurfaces;
   int m_getBufferError;
 
+  // Video thread only
+  double m_initialAspect{0.0};
+  CDataCacheCore::VideoDrawSize m_drawSize;
+  bool m_hwScalingEnabled{false};
+
   COutput m_vaapiOutput;
   CVaapiBufferStats m_bufferStats;
   CEvent m_inMsgEvent;
   CVaapiRenderPicture *m_presentPicture = nullptr;
 
   int m_codecControl;
+  bool m_drainFlushed = false; //!< postproc was asked to release its pictures for the ongoing drain
+  int m_drainsPending = 0;
   CProcessInfo& m_processInfo;
 
   static CCapabilities m_capFormats;
@@ -648,8 +695,16 @@ public:
   virtual void ClearRef(CVaapiProcessedPicture &pic) = 0;
   virtual void Flush() = 0;
   virtual bool UpdateDeintMethod(EINTERLACEMETHOD method) = 0;
+  /*!
+   * \brief Make the postproc release the pictures it holds back for later use (e.g. as
+   *        reference), as no further picture will arrive for now.
+   * \return true if Filter() may return pictures now
+   */
+  virtual bool Drain() { return false; }
+  virtual bool DrainBlocked() const { return false; }
   virtual bool DoesSync() = 0;
   virtual bool WantsPic() {return true;}
+  virtual bool IsHwScaling() const { return false; }
   virtual bool UseVideoSurface() = 0;
   virtual void Discard(COutput* output, ReadyToDispose cb) { (output->*cb)(this); }
 
@@ -671,6 +726,8 @@ public:
   void ClearRef(CVaapiProcessedPicture &pic) override;
   void Flush() override;
   bool UpdateDeintMethod(EINTERLACEMETHOD method) override;
+  bool Drain() override;
+  bool DrainBlocked() const override { return m_drainBlocked; }
   bool DoesSync() override;
   bool UseVideoSurface() override;
   void Discard(COutput *output, ReadyToDispose cb) override;
@@ -697,6 +754,7 @@ public:
   void Flush() override;
   bool UpdateDeintMethod(EINTERLACEMETHOD method) override;
   bool DoesSync() override;
+  bool IsHwScaling() const override { return m_scalingRequested; }
   bool WantsPic() override;
   bool UseVideoSurface() override;
   void Discard(COutput *output, ReadyToDispose cb) override;
@@ -710,9 +768,21 @@ protected:
   std::deque<CVaapiDecodedPicture> m_decodedPics;
   VABufferID m_filter = VA_INVALID_ID;
   int m_forwardRefs, m_backwardRefs;
-  int m_currentIdx;
-  int m_frameCount;
+  int m_currentIdx = 0;
+  int m_frameCount = 0;
+  int m_lastOutIdx = -1;
+  int m_drainIdx = -1;
+  bool m_drainBlocked = false;
   EINTERLACEMETHOD m_vppMethod;
+  // Output surface size used by the VPP pipeline.
+  int m_scaleWidth{0};
+  int m_scaleHeight{0};
+  bool m_scalingRequested{false};
+  // The driver takes CICP code points for both VPP input and output.
+  bool m_explicitColorStandard{false};
+  // VA_FILTER_SCALING_* flags for the scaling VPP, read from settings in PreInit.
+  unsigned int m_scalingFilterFlags{VA_FILTER_SCALING_HQ};
+  std::int32_t m_outFourcc{0};
   ReadyToDispose m_cbDispose = nullptr;
   COutput *m_pOut = nullptr;
 };
@@ -732,12 +802,18 @@ public:
   void ClearRef(CVaapiProcessedPicture &pic) override;
   void Flush() override;
   bool UpdateDeintMethod(EINTERLACEMETHOD method) override;
+  bool Drain() override;
   bool DoesSync() override;
   bool UseVideoSurface() override;
   void Discard(COutput *output, ReadyToDispose cb) override;
 protected:
   bool CheckSuccess(VAStatus status, const std::string& function);
   void Close();
+  bool UsesBwdif() const
+  {
+    return m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE ||
+           m_diMethod == VS_INTERLACEMETHOD_DEINTERLACE_ALL;
+  }
   DllLibSSE4 m_dllSSE4;
   uint8_t *m_cache;
   AVFilterGraph* m_pFilterGraph;
@@ -745,6 +821,8 @@ protected:
   AVFilterContext* m_pFilterOut;
   AVFrame *m_pFilterFrameIn;
   AVFrame *m_pFilterFrameOut;
+  bool m_graphFed = false; //!< graph received pictures and may still hold some
+  bool m_graphEof = false; //!< graph was drained, it has to be rebuilt before reuse
   EINTERLACEMETHOD m_diMethod;
   VideoPicture m_DVDPic;
   double m_frametime;
